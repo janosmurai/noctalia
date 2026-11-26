@@ -51,6 +51,8 @@ public:
   // Content scale of the hosting surface; scales the scrollbar geometry.
   void setContentScale(float scale);
   void scrollToIndex(std::size_t index);
+  // Scrolls the least distance that brings the item fully into view (no-op when already visible).
+  void ensureIndexVisible(std::size_t index);
 
   ScrollView& scrollView() noexcept { return *m_scroll; }
 
@@ -103,4 +105,5 @@ private:
   std::optional<std::size_t> m_hoveredIndex;
   bool m_pendingScrollToIndex = false;
   std::size_t m_pendingScrollIndex = 0;
+  bool m_pendingScrollMinimal = false;
 };

@@ -2,6 +2,8 @@
 
 #include "compositors/compositor_platform.h"
 #include "config/config_service.h"
+#include "core/deferred_call.h"
+#include "core/input/key_modifiers.h"
 #include "core/input/keybind_matcher.h"
 #include "core/log.h"
 #include "i18n/i18n.h"
@@ -14,8 +16,12 @@
 #include "render/core/texture_manager.h"
 #include "shell/app_icon_colorization_settings.h"
 #include "shell/control_center/control_center_panel.h"
+#include "shell/control_center/tabs/notification_list_selection.h"
 #include "shell/panel/panel_button_style.h"
 #include "shell/panel/panel_manager.h"
+#include "system/app_identity.h"
+#include "system/desktop_entry.h"
+#include "system/desktop_entry_launch.h"
 #include "time/time_format.h"
 #include "ui/builders.h"
 #include "ui/controls/flex.h"
@@ -43,6 +49,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <xkbcommon/xkbcommon-keysyms.h>
 
 using namespace control_center;
 
@@ -360,6 +367,26 @@ namespace {
     return "id:" + std::to_string(notification.id);
   }
 
+  // Stable list key for a display row; also identifies the keyboard selection across rebuilds.
+  std::uint64_t displayItemKey(const NotificationDisplayItem& item) {
+    if (item.kind == NotificationDisplayItemKind::CollapsedGroup) {
+      return static_cast<std::uint64_t>(item.notificationId) | (1ULL << 32);
+    }
+    if (item.kind == NotificationDisplayItemKind::GroupHeader) {
+      return std::hash<std::string>{}(item.groupKey) | (2ULL << 62);
+    }
+    return item.notificationId;
+  }
+
+  bool hasDefaultAction(const std::vector<std::string>& actions) {
+    for (std::size_t i = 0; i + 1 < actions.size(); i += 2) {
+      if (actions[i] == "default") {
+        return true;
+      }
+    }
+    return false;
+  }
+
   struct NotificationGroup {
     std::string groupKey;
     std::string appName;
@@ -492,8 +519,8 @@ namespace {
 
     void bind(
         Renderer& renderer, const NotificationDisplayItem& item, const NotificationHistoryEntry& entry, float width,
-        bool expanded, bool showHistoryActions, IconResolver& iconResolver, std::optional<ColorSpec> iconTint,
-        std::function<void()> onToggleExpanded, std::function<void()> onRemove,
+        bool expanded, bool showHistoryActions, bool selected, IconResolver& iconResolver,
+        std::optional<ColorSpec> iconTint, std::function<void()> onToggleExpanded, std::function<void()> onRemove,
         const std::function<void(uint32_t, const std::string&)>& onAction
     ) {
       const NotificationCardMetrics metrics =
@@ -511,6 +538,15 @@ namespace {
       } else {
         m_card->setFill(colorSpecFromRole(ColorRole::SurfaceContainer, m_fillOpacity));
         m_iconSlot->setFill(colorSpecFromRole(ColorRole::SurfaceContainer, m_fillOpacity));
+      }
+
+      // The keyboard selection is drawn as a primary outline; otherwise restore the card's default border.
+      if (selected) {
+        m_card->setBorder(colorSpecFromRole(ColorRole::Primary), Style::focusRingWidth * m_scale);
+      } else if (Style::cardBordersEnabled()) {
+        m_card->setBorder(colorSpecFromRole(ColorRole::OutlineVariant), Style::borderWidth);
+      } else {
+        m_card->clearBorder();
       }
 
       const float iconPx = kHistoryIconSize * m_scale;
@@ -745,14 +781,15 @@ public:
     if (index >= m_owner.m_filtered.size()) {
       return static_cast<std::uint64_t>(index);
     }
-    const auto& item = m_owner.m_filtered[index];
-    if (item.kind == NotificationDisplayItemKind::CollapsedGroup) {
-      return static_cast<std::uint64_t>(item.notificationId) | (1ULL << 32);
-    }
-    if (item.kind == NotificationDisplayItemKind::GroupHeader) {
-      return std::hash<std::string>{}(item.groupKey) | (2ULL << 62);
-    }
-    return item.notificationId;
+    return displayItemKey(m_owner.m_filtered[index]);
+  }
+
+  // Rows are clickable: a click selects the card and opens its app, like Enter.
+  bool itemInteractive(std::size_t index) const override { return index < m_owner.m_filtered.size(); }
+
+  void onActivate(std::size_t index) override {
+    m_owner.selectIndex(index, false);
+    m_owner.openDisplayItem(index);
   }
 
   std::uint64_t itemRevision(std::size_t index) const override {
@@ -769,6 +806,7 @@ public:
     revision ^= static_cast<std::uint64_t>(Style::cornerRadiusScale() * 10000.0F) * 0xC2B2AE3D27D4EB4FULL;
     revision ^= (static_cast<std::uint64_t>(item.totalCount) << 16U);
     revision ^= (static_cast<std::uint64_t>(item.kind) << 48U);
+    revision ^= m_owner.isSelectedIndex(index) ? 0x9E3779B97F4A7C15ULL : 0ULL;
     return revision;
   }
 
@@ -821,7 +859,8 @@ public:
     const bool showHistoryActions = m_owner.m_notifications->hasPendingDBusClose(entry->notification.id);
     row->bind(
         renderer, displayItem, *entry, width, m_owner.m_expandedIds.contains(entry->notification.id),
-        showHistoryActions, m_owner.m_iconResolver, m_owner.m_lastIconTint, std::move(onToggle), std::move(onRemove),
+        showHistoryActions, m_owner.isSelectedIndex(index), m_owner.m_iconResolver, m_owner.m_lastIconTint,
+        std::move(onToggle), std::move(onRemove),
         [this](uint32_t id, const std::string& key) { m_owner.invokeNotificationAction(id, key); }
     );
   }
@@ -1025,6 +1064,9 @@ void NotificationsTab::onClose() {
   m_filtered.clear();
   m_expandedIds.clear();
   m_expandedGroupKeys.clear();
+  m_selectedKey.reset();
+  m_selectedIndexHint = 0;
+  m_pendingSelectGroupKey.reset();
   m_lastSerial = 0;
   m_lastRelativeTimeSlot = -1;
   m_lastRebuildFilterIndex = static_cast<std::size_t>(-1);
@@ -1181,23 +1223,303 @@ void NotificationsTab::toggleDoNotDisturb() {
 }
 
 bool NotificationsTab::handleKey(std::uint32_t sym, std::uint32_t modifiers, bool pressed, bool preedit) {
-  if (!pressed || preedit || !KeybindMatcher::matches(KeybindAction::Delete, sym, modifiers)) {
+  if (!pressed || preedit || m_notifications == nullptr) {
     return false;
   }
+  const std::uint32_t mods = modifiers & (KeyMod::Shift | KeyMod::Ctrl | KeyMod::Alt | KeyMod::Super);
+  const bool plain = mods == 0;
+
+  if (sym == XKB_KEY_Delete && mods == KeyMod::Shift) {
+    if (m_notifications->history().empty()) {
+      return false;
+    }
+    clearAllNotifications();
+    return true;
+  }
+
   dropVanishedFiltered();
-  if (m_filtered.empty() || m_notifications == nullptr) {
+  if (m_filtered.empty()) {
     return false;
   }
-  const auto& top = m_filtered.front();
-  if (top.kind == NotificationDisplayItemKind::CollapsedGroup || top.kind == NotificationDisplayItemKind::GroupHeader) {
-    removeGroupEntries(top.groupKey);
-  } else {
-    const auto* entry = m_notifications->findHistoryEntry(top.notificationId);
-    if (entry != nullptr) {
-      removeNotificationEntry(entry->notification.id, entry->active);
+
+  // Vim-style keys are matched here rather than through the global keybinds: this tab has no text
+  // input, while bare letters bound globally would break typing in the launcher.
+  if ((plain && sym == XKB_KEY_j) || KeybindMatcher::matches(KeybindAction::Down, sym, modifiers)) {
+    moveSelection(1);
+    return true;
+  }
+  if ((plain && sym == XKB_KEY_k) || KeybindMatcher::matches(KeybindAction::Up, sym, modifiers)) {
+    moveSelection(-1);
+    return true;
+  }
+  if (plain && sym == XKB_KEY_g) {
+    selectIndex(std::size_t{0});
+    return true;
+  }
+  if (sym == XKB_KEY_G && (plain || mods == KeyMod::Shift)) {
+    selectIndex(m_filtered.size() - 1);
+    return true;
+  }
+
+  const std::optional<std::size_t> selected = selectedIndex();
+  if ((plain && sym == XKB_KEY_d) || KeybindMatcher::matches(KeybindAction::Delete, sym, modifiers)) {
+    // Without a selection this keeps the old behavior of removing the top notification.
+    removeDisplayItem(selected.value_or(0));
+    return true;
+  }
+  if (!selected.has_value()) {
+    return false;
+  }
+
+  if (plain && sym == XKB_KEY_space) {
+    setDisplayItemExpanded(*selected, std::nullopt);
+    return true;
+  }
+  if (plain && sym == XKB_KEY_l) {
+    setDisplayItemExpanded(*selected, true);
+    return true;
+  }
+  if (plain && sym == XKB_KEY_h) {
+    setDisplayItemExpanded(*selected, false);
+    return true;
+  }
+  if (KeybindMatcher::matches(KeybindAction::Validate, sym, modifiers)) {
+    openDisplayItem(*selected);
+    return true;
+  }
+  if (KeybindMatcher::matches(KeybindAction::Cancel, sym, modifiers)) {
+    selectIndex(std::nullopt);
+    return true;
+  }
+  return false;
+}
+
+std::optional<std::size_t> NotificationsTab::selectedIndex() const {
+  if (!m_selectedKey.has_value()) {
+    return std::nullopt;
+  }
+  for (std::size_t i = 0; i < m_filtered.size(); ++i) {
+    if (displayItemKey(m_filtered[i]) == *m_selectedKey) {
+      return i;
     }
   }
-  return true;
+  return std::nullopt;
+}
+
+bool NotificationsTab::isSelectedIndex(std::size_t index) const {
+  return m_selectedKey.has_value() && index < m_filtered.size() && displayItemKey(m_filtered[index]) == *m_selectedKey;
+}
+
+void NotificationsTab::selectIndex(std::optional<std::size_t> index, bool scroll) {
+  const std::optional<std::size_t> previous = selectedIndex();
+  if (index.has_value() && *index < m_filtered.size()) {
+    m_selectedKey = displayItemKey(m_filtered[*index]);
+    m_selectedIndexHint = *index;
+  } else {
+    index.reset();
+    m_selectedKey.reset();
+  }
+  if (previous == index) {
+    return;
+  }
+
+  if (m_list != nullptr) {
+    if (previous.has_value()) {
+      m_list->notifyItemChanged(*previous);
+    }
+    if (index.has_value()) {
+      m_list->notifyItemChanged(*index);
+      if (scroll) {
+        m_list->ensureIndexVisible(*index);
+      }
+    }
+  }
+  PanelManager::instance().refresh();
+}
+
+void NotificationsTab::moveSelection(std::ptrdiff_t delta) {
+  selectIndex(notification_list_selection::step(selectedIndex(), delta, m_filtered.size()));
+}
+
+void NotificationsTab::reconcileSelection() {
+  if (m_pendingSelectGroupKey.has_value()) {
+    const std::string groupKey = std::move(*m_pendingSelectGroupKey);
+    m_pendingSelectGroupKey.reset();
+    for (std::size_t i = 0; i < m_filtered.size(); ++i) {
+      if (m_filtered[i].groupKey == groupKey && m_filtered[i].kind != NotificationDisplayItemKind::GroupChild) {
+        m_selectedKey = displayItemKey(m_filtered[i]);
+        m_selectedIndexHint = i;
+        if (m_list != nullptr) {
+          m_list->ensureIndexVisible(i);
+        }
+        return;
+      }
+    }
+  }
+  if (!m_selectedKey.has_value()) {
+    return;
+  }
+
+  std::vector<std::uint64_t> keys;
+  keys.reserve(m_filtered.size());
+  for (const auto& item : m_filtered) {
+    keys.push_back(displayItemKey(item));
+  }
+  const auto index = notification_list_selection::reconcile(keys, *m_selectedKey, m_selectedIndexHint);
+  if (!index.has_value()) {
+    m_selectedKey.reset();
+    return;
+  }
+  const bool moved = keys[*index] != *m_selectedKey;
+  m_selectedKey = keys[*index];
+  m_selectedIndexHint = *index;
+  if (moved && m_list != nullptr) {
+    m_list->ensureIndexVisible(*index);
+  }
+}
+
+void NotificationsTab::removeDisplayItem(std::size_t index) {
+  if (index >= m_filtered.size() || m_notifications == nullptr) {
+    return;
+  }
+  const NotificationDisplayItem item = m_filtered[index];
+  if (item.kind == NotificationDisplayItemKind::CollapsedGroup
+      || item.kind == NotificationDisplayItemKind::GroupHeader) {
+    removeGroupEntries(item.groupKey);
+  } else if (const auto* entry = m_notifications->findHistoryEntry(item.notificationId); entry != nullptr) {
+    removeNotificationEntry(entry->notification.id, entry->active);
+  }
+}
+
+void NotificationsTab::setDisplayItemExpanded(std::size_t index, std::optional<bool> expand) {
+  if (index >= m_filtered.size()) {
+    return;
+  }
+  const NotificationDisplayItem item = m_filtered[index];
+  switch (item.kind) {
+  case NotificationDisplayItemKind::CollapsedGroup:
+    if (expand.value_or(true)) {
+      m_pendingSelectGroupKey = item.groupKey;
+      toggleGroupExpanded(item.groupKey);
+    }
+    return;
+  case NotificationDisplayItemKind::GroupHeader:
+    if (!expand.value_or(false)) {
+      m_pendingSelectGroupKey = item.groupKey;
+      toggleGroupExpanded(item.groupKey);
+    }
+    return;
+  case NotificationDisplayItemKind::GroupChild:
+    // Collapsing a child whose text is not expanded folds its whole group.
+    if (expand.has_value() && !*expand && !m_expandedIds.contains(item.notificationId)) {
+      m_pendingSelectGroupKey = item.groupKey;
+      toggleGroupExpanded(item.groupKey);
+      return;
+    }
+    break;
+  case NotificationDisplayItemKind::Single:
+    break;
+  }
+  const bool isExpanded = m_expandedIds.contains(item.notificationId);
+  if (isExpanded != expand.value_or(!isExpanded)) {
+    toggleNotificationExpanded(item.notificationId);
+  }
+}
+
+void NotificationsTab::openDisplayItem(std::size_t index) {
+  if (index >= m_filtered.size() || m_notifications == nullptr) {
+    return;
+  }
+  // Group rows carry their latest notification's id.
+  const uint32_t id = m_filtered[index].notificationId;
+  const auto* entry = m_notifications->findHistoryEntry(id);
+  if (entry == nullptr) {
+    return;
+  }
+  const Notification notification = entry->notification;
+
+  // Same as clicking the popup: the default action, while the sending app still tracks the notification.
+  bool opened = false;
+  if (m_notifications->hasPendingDBusClose(id) && hasDefaultAction(notification.actions)) {
+    const std::string activationToken =
+        m_platform != nullptr ? m_platform->requestActivationToken(m_platform->lastPointerSurface()) : std::string{};
+    opened = m_notifications->invokeAction(id, "default", activationToken, true);
+  }
+  if (!opened) {
+    opened = focusOrLaunchApp(notification);
+  }
+  if (opened) {
+    PanelManager::instance().close();
+  } else {
+    kLog.debug("notification history: no app to open for #{}", id);
+  }
+}
+
+bool NotificationsTab::focusOrLaunchApp(const Notification& notification) {
+  std::vector<std::string> appKeys;
+  if (notification.desktopEntry.has_value() && !StringUtils::isBlank(*notification.desktopEntry)) {
+    appKeys.push_back(*notification.desktopEntry);
+  }
+  if (!StringUtils::isBlank(notification.appName)) {
+    appKeys.push_back(notification.appName);
+  }
+  if (appKeys.empty()) {
+    return false;
+  }
+
+  const auto& entries = desktopEntries();
+  std::vector<std::optional<DesktopEntry>> resolved;
+  resolved.reserve(appKeys.size());
+  for (const auto& key : appKeys) {
+    resolved.push_back(app_identity::findDesktopEntry(key, entries));
+  }
+
+  // Prefer an already open window of the app over starting a new instance.
+  if (m_platform != nullptr) {
+    for (std::size_t i = 0; i < appKeys.size(); ++i) {
+      std::vector<ToplevelInfo> windows;
+      if (resolved[i].has_value()) {
+        const auto& entry = *resolved[i];
+        windows = m_platform->windowsForApp(
+            entry.idLower, entry.startupWmClassLower.empty() ? entry.idLower : entry.startupWmClassLower
+        );
+      }
+      if (windows.empty()) {
+        const std::string keyLower = StringUtils::toLower(appKeys[i]);
+        windows = m_platform->windowsForApp(keyLower, keyLower);
+      }
+      if (!windows.empty()) {
+        m_platform->activateToplevelInfo(windows.back());
+        return true;
+      }
+    }
+  }
+
+  for (const auto& entry : resolved) {
+    if (!entry.has_value() || entry->exec.empty() || m_platform == nullptr || m_config == nullptr) {
+      continue;
+    }
+    auto& platform = *m_platform;
+    auto& configService = *m_config;
+    DeferredCall::callLater([&platform, &configService, launchEntry = *entry] {
+      std::string token;
+      if (platform.hasXdgActivation()) {
+        token = platform.requestActivationToken(nullptr);
+      }
+      (void)desktop_entry_launch::launchEntry(
+          launchEntry,
+          desktop_entry_launch::LaunchOptions{
+              .activationToken = std::move(token),
+              .runAsSystemdService = configService.config().shell.launchAppsAsSystemdServices,
+              .customCommand = configService.config().shell.launchAppsCustomCommand,
+              .dbusActivatable = launchEntry.dbusActivatable,
+              .dbusAppId = launchEntry.id,
+          }
+      );
+    });
+    return true;
+  }
+  return false;
 }
 
 void NotificationsTab::removeNotificationEntry(uint32_t id, bool wasActive) {
@@ -1322,6 +1644,11 @@ bool NotificationsTab::refreshDataSnapshot() {
     return false;
   }
 
+  if (m_filterIndex != m_lastRebuildFilterIndex) {
+    m_selectedKey.reset();
+    m_pendingSelectGroupKey.reset();
+  }
+
   if (m_notifications != nullptr) {
     m_filtered.reserve(m_notifications->history().size());
 
@@ -1425,6 +1752,7 @@ bool NotificationsTab::refreshDataSnapshot() {
   m_lastRelativeTimeSlot = relativeSlot;
   m_lastRebuildFilterIndex = m_filterIndex;
   m_lastGroupByApp = groupByApp;
+  reconcileSelection();
 
   updateEmptyState(hasHistory, !m_filtered.empty());
   if (m_list != nullptr) {
@@ -1484,8 +1812,11 @@ void NotificationsTab::dropVanishedFiltered() {
   const auto vanished = [this](const NotificationDisplayItem& item) {
     return m_notifications->findHistoryEntry(item.notificationId) == nullptr;
   };
-  if (std::erase_if(m_filtered, vanished) > 0 && m_list != nullptr) {
-    m_list->notifyDataChanged();
+  if (std::erase_if(m_filtered, vanished) > 0) {
+    reconcileSelection();
+    if (m_list != nullptr) {
+      m_list->notifyDataChanged();
+    }
   }
 }
 

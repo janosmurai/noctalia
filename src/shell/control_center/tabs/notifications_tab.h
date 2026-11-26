@@ -19,6 +19,7 @@ class NotificationManager;
 class ConfigService;
 class CompositorPlatform;
 struct NotificationHistoryEntry;
+struct Notification;
 class Button;
 class Segmented;
 class VirtualListView;
@@ -68,6 +69,18 @@ private:
   void updateEmptyState(bool hasHistory, bool hasFiltered);
   std::optional<std::size_t> filteredIndexForId(uint32_t id) const;
 
+  // Keyboard selection: a highlighted row driven by j/k and the arrow keys.
+  bool isSelectedIndex(std::size_t index) const;
+  std::optional<std::size_t> selectedIndex() const;
+  void selectIndex(std::optional<std::size_t> index, bool scroll = true);
+  void moveSelection(std::ptrdiff_t delta);
+  void reconcileSelection();
+  void removeDisplayItem(std::size_t index);
+  // expand: true/false sets the state, nullopt toggles it.
+  void setDisplayItemExpanded(std::size_t index, std::optional<bool> expand);
+  void openDisplayItem(std::size_t index);
+  bool focusOrLaunchApp(const Notification& notification);
+
   // The filter slide keeps its snapshot; this only removes ids history no longer holds.
   void dropVanishedFiltered();
   void cancelFilterSlide();
@@ -96,6 +109,12 @@ private:
   std::size_t m_filterIndex = 0;
   std::unordered_set<uint32_t> m_expandedIds;
   std::unordered_set<std::string> m_expandedGroupKeys;
+  // Selected row, tracked by its list key so it survives rebuilds; the index hint keeps the
+  // position when the row disappears.
+  std::optional<std::uint64_t> m_selectedKey;
+  std::size_t m_selectedIndexHint = 0;
+  // After a keyboard expand/collapse, the group whose row should take the selection once rebuilt.
+  std::optional<std::string> m_pendingSelectGroupKey;
   std::uint64_t m_lastSerial = 0;
   /// Wall-clock coarse slot so relative times (e.g. "2 min ago") refresh without churning every frame.
   std::int64_t m_lastRelativeTimeSlot = -1;

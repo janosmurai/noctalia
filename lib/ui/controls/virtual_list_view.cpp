@@ -164,6 +164,14 @@ void VirtualListView::setContentScale(float scale) {
 void VirtualListView::scrollToIndex(std::size_t index) {
   m_pendingScrollToIndex = true;
   m_pendingScrollIndex = index;
+  m_pendingScrollMinimal = false;
+  markLayoutDirty();
+}
+
+void VirtualListView::ensureIndexVisible(std::size_t index) {
+  m_pendingScrollToIndex = true;
+  m_pendingScrollIndex = index;
+  m_pendingScrollMinimal = true;
   markLayoutDirty();
 }
 
@@ -193,7 +201,18 @@ void VirtualListView::doLayout(Renderer& renderer) {
   if (m_pendingScrollToIndex) {
     m_pendingScrollToIndex = false;
     if (m_pendingScrollIndex < m_itemCount && m_pendingScrollIndex < m_itemOffsets.size()) {
-      m_scroll->requestScrollToOffset(m_itemOffsets[m_pendingScrollIndex]);
+      const float itemTop = m_itemOffsets[m_pendingScrollIndex];
+      if (!m_pendingScrollMinimal) {
+        m_scroll->requestScrollToOffset(itemTop);
+      } else if (m_pendingScrollIndex < m_itemHeights.size()) {
+        const float itemBottom = itemTop + m_itemHeights[m_pendingScrollIndex];
+        const float current = m_scroll->scrollOffset();
+        if (itemTop < current) {
+          m_scroll->requestScrollToOffset(itemTop);
+        } else if (itemBottom > current + viewportH) {
+          m_scroll->requestScrollToOffset(std::min(itemTop, itemBottom - viewportH));
+        }
+      }
     }
   }
 
