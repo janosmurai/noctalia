@@ -1229,7 +1229,8 @@ bool NotificationsTab::handleKey(std::uint32_t sym, std::uint32_t modifiers, boo
   const std::uint32_t mods = modifiers & (KeyMod::Shift | KeyMod::Ctrl | KeyMod::Alt | KeyMod::Super);
   const bool plain = mods == 0;
 
-  if (sym == XKB_KEY_Delete && mods == KeyMod::Shift) {
+  // Shift+Delete and D (Shift+d) clear everything.
+  if ((sym == XKB_KEY_Delete || sym == XKB_KEY_D) && mods == KeyMod::Shift) {
     if (m_notifications->history().empty()) {
       return false;
     }
@@ -1275,11 +1276,11 @@ bool NotificationsTab::handleKey(std::uint32_t sym, std::uint32_t modifiers, boo
     setDisplayItemExpanded(*selected, std::nullopt);
     return true;
   }
-  if (plain && sym == XKB_KEY_l) {
+  if ((plain && sym == XKB_KEY_l) || KeybindMatcher::matches(KeybindAction::Right, sym, modifiers)) {
     setDisplayItemExpanded(*selected, true);
     return true;
   }
-  if (plain && sym == XKB_KEY_h) {
+  if ((plain && sym == XKB_KEY_h) || KeybindMatcher::matches(KeybindAction::Left, sym, modifiers)) {
     setDisplayItemExpanded(*selected, false);
     return true;
   }
