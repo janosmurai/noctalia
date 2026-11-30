@@ -1288,10 +1288,7 @@ bool NotificationsTab::handleKey(std::uint32_t sym, std::uint32_t modifiers, boo
     openDisplayItem(*selected);
     return true;
   }
-  if (KeybindMatcher::matches(KeybindAction::Cancel, sym, modifiers)) {
-    selectIndex(std::nullopt);
-    return true;
-  }
+  // Cancel (Esc) is left to the panel, which closes it.
   return false;
 }
 
