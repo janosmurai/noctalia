@@ -1535,7 +1535,13 @@ void PanelManager::applyKeyboardRelaxation(LayerShellKeyboard mode) {
 
   // A fresh grab must start after the layer commit so its keyboard refocus wins
   // over compositors applying follow-mouse focus during Exclusive -> OnDemand.
-  m_focusGrab.reset();
+  // The previous grab is released only once the replacement is active: destroying
+  // the active grab first makes Hyprland refocus the window under the pointer
+  // (follow_mouse = 1), so keys typed before the new grab lands reach that window.
+  // Committing the replacement ends the old grab and sends it `cleared`, which
+  // must no longer close the panel.
+  std::unique_ptr<FocusGrab> previous = std::move(m_focusGrab);
+  previous->setOnCleared({});
   m_layerSurface->setKeyboardInteractivity(mode);
   m_focusGrab = std::move(replacement);
   m_platform->wayland().setPopupGrabHost(this);
@@ -1546,6 +1552,7 @@ void PanelManager::applyKeyboardRelaxation(LayerShellKeyboard mode) {
 
   addFocusGrabWhitelistSurfaces(*m_focusGrab, focusSurface);
   m_focusGrab->commit();
+  previous.reset();
 }
 
 void PanelManager::addFocusGrabWhitelistSurfaces(FocusGrab& grab, wl_surface* excludedSurface) {
